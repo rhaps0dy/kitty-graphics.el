@@ -191,6 +191,66 @@ needs them to update its own grid for tmux-window-switch correctness)."
        (kitty-gfx--frame-getenv "TMUX")
        (string-match-p "\e_G" str)))
 
+(defun kitty-gfx--tmux-call (frame &rest args)
+  "Run tmux with ARGS against FRAME's tmux server; return stdout or nil.
+Talks to the server over the socket path from the frame's TMUX env
+var (so emacs --daemon clients reach the right server); the current
+pane is resolved from the inherited TMUX_PANE.  Returns nil outside
+tmux, when tmux is not on PATH, or when the call fails."
+  (when-let* ((tmux-env (kitty-gfx--frame-getenv "TMUX" frame))
+              (socket (car (split-string tmux-env ","))))
+    (when (executable-find "tmux")
+      (with-temp-buffer
+        (when (zerop (ignore-errors
+                       (apply #'call-process "tmux" nil t nil
+                              "-S" socket args)))
+          (string-trim (buffer-string)))))))
+
+(defun kitty-gfx--tmux-client-termnames (&optional frame)
+  "Return the terminal names of all clients attached to FRAME's tmux server.
+Nil when not in tmux or when the server cannot be reached."
+  (when-let* ((out (kitty-gfx--tmux-call frame "list-clients"
+                                         "-F" "#{client_termname}")))
+    (split-string out "\n" t)))
+
+(defun kitty-gfx--tmux-passthrough-enabled-p (&optional frame)
+  "Return non-nil when the current pane's allow-passthrough is on or all.
+Without it tmux eats the DCS-wrapped APC sequences and Kitty graphics
+can never reach the outer terminal."
+  (when-let* ((val (kitty-gfx--tmux-call frame "show" "-Apv"
+                                         "allow-passthrough")))
+    (string-match-p "\\`\\(on\\|all\\)" val)))
+
+(defun kitty-gfx--tmux-client-kitty-p (&optional frame)
+  "Return non-nil when a tmux client terminal speaks Kitty graphics.
+Panes see TERM=tmux-256color and a masked TERM_PROGRAM, and over ssh
+no terminal env markers survive either, so instead ask the tmux
+server for the terminal names of the attached clients
+(#{client_termname}).  All currently attached clients are
+considered; if any speaks the Kitty protocol, the image renders at
+least there.  This is necessarily a snapshot -- clients attach and
+detach -- but it reflects who is attached at detection time, which
+is also who rendering will target.
+
+Requires the pane's allow-passthrough option to be on or all --
+without it the backend would activate and then silently render
+nothing.  When a client is Kitty-capable but passthrough is off,
+say so loudly: it is a one-line tmux.conf fix."
+  (when-let* ((termnames (kitty-gfx--tmux-client-termnames frame)))
+    (let ((kitty-client (let ((case-fold-search t))
+                          (seq-some (lambda (name)
+                                      (string-match-p
+                                       "kitty\\|ghostty\\|wezterm" name))
+                                    termnames)))
+          (passthrough (kitty-gfx--tmux-passthrough-enabled-p frame)))
+      (kitty-gfx--log "tmux-client: termnames=%S kitty=%s passthrough=%s"
+                       termnames (if kitty-client "yes" "no")
+                       (if passthrough "yes" "no"))
+      (when (and kitty-client (not passthrough))
+        (kitty-gfx--log "tmux-client: WARNING client supports Kitty graphics but tmux allow-passthrough is off; add `set -g allow-passthrough on' to tmux.conf")
+        (message "kitty-graphics: your terminal supports Kitty graphics, but tmux allow-passthrough is off -- add `set -g allow-passthrough on' to tmux.conf"))
+      (and kitty-client passthrough))))
+
 (defun kitty-gfx--terminal-send (str)
   "Send STR to terminal, or log it in dry-run mode.
 All terminal escape output should go through this function.
@@ -825,8 +885,12 @@ Over ssh none of those env markers survive -- ssh forwards only
 TERM -- so we also accept a Kitty-capable TERM (xterm-kitty,
 xterm-ghostty, wezterm), falling back to the frame's `tty-type'
 parameter for daemon clients, and as a last resort probe the
-terminal in-band via `kitty-gfx--query-kitty-support'.  The probe
-is skipped inside tmux, where the APC reply never reaches us."
+terminal in-band via `kitty-gfx--query-kitty-support'.
+
+Inside tmux both signals fail (TERM is tmux-*, and an in-band probe
+is unreliable: tmux answers DA1 itself and may eat the APC reply),
+so instead ask the tmux server what its attached clients are via
+`kitty-gfx--tmux-client-kitty-p'."
   (let* ((frame (selected-frame))
          (kitty-pid (kitty-gfx--frame-getenv "KITTY_PID" frame))
          (term-prog (kitty-gfx--frame-getenv "TERM_PROGRAM" frame))
@@ -846,6 +910,12 @@ is skipped inside tmux, where the APC reply never reaches us."
                         (and term
                              (let ((case-fold-search t))
                                (string-match-p "kitty\\|ghostty\\|wezterm" term)))
+                        ;; Inside tmux, panes can't see the outer terminal
+                        ;; (TERM is tmux-*, env markers are masked or lost
+                        ;; over ssh), so ask the tmux server about its
+                        ;; attached clients instead.
+                        (and in-tmux
+                             (kitty-gfx--tmux-client-kitty-p frame))
                         (and (not in-tmux)
                              (not (display-graphic-p frame))
                              (kitty-gfx--query-kitty-support)))))
@@ -993,13 +1063,24 @@ Memoised in `kitty-gfx--tmux-version-cache'."
 Returns nil outside tmux, nil when `kitty-gfx-tmux-allow-sixel' is off,
 nil when tmux's version cannot be determined, and nil for tmux < 3.4.
 TMUX is read via `kitty-gfx--frame-getenv' so this works under
-emacs --daemon clients; FRAME defaults to the selected frame."
+emacs --daemon clients; FRAME defaults to the selected frame.
+
+tmux >= 3.4 renders Sixel only onto client terminals that advertise
+it, so when the server is reachable also require `sixel' in some
+attached client's #{client_termfeatures} -- otherwise tmux accepts
+the DCS and silently draws nothing (e.g. Ghostty, which speaks the
+Kitty protocol but not Sixel).  When the server cannot be queried,
+keep the optimistic version-only answer."
   (and (kitty-gfx--frame-getenv "TMUX" frame)
        kitty-gfx-tmux-allow-sixel
        (let ((ver (kitty-gfx--tmux-version)))
          (and ver
               (or (> (car ver) 3)
-                  (and (= (car ver) 3) (>= (cadr ver) 4)))))))
+                  (and (= (car ver) 3) (>= (cadr ver) 4)))))
+       (let ((feats (kitty-gfx--tmux-call frame "list-clients"
+                                          "-F" "#{client_termfeatures}")))
+         (or (null feats)
+             (string-match-p "sixel" feats)))))
 
 (defun kitty-gfx--sixel-detect ()
   "Return non-nil if the terminal likely supports Sixel protocol.
