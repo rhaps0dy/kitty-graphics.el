@@ -769,6 +769,49 @@ env otherwise."
   (let ((f (or frame (selected-frame))))
     (or (getenv var f) (getenv var))))
 
+(defvar kitty-gfx--kitty-query-cache nil
+  "Cached result of the in-band Kitty graphics probe.
+`supported', `unsupported', or nil when not yet probed.")
+
+(defun kitty-gfx--query-kitty-support ()
+  "Probe the terminal in-band for Kitty graphics protocol support.
+Sends a 1x1 query-action image (a=q) followed by a DA1 sentinel and
+looks for the APC \"\\e_Gi=31;...\" reply that Kitty-protocol
+terminals emit -- the same probe `kitten icat' uses.  Unlike the
+env-var markers in `kitty-gfx--kitty-detect', this works over ssh
+(which forwards only TERM) and with any TERM value.  Every terminal
+answers DA1, so the sentinel keeps us from waiting out the full
+timeout on terminals without graphics support.  The result is cached
+in `kitty-gfx--kitty-query-cache'.  Returns non-nil when supported."
+  (pcase kitty-gfx--kitty-query-cache
+    ('supported t)
+    ('unsupported nil)
+    (_
+     (let ((response "")
+           (done nil)
+           (found nil)
+           (deadline (+ (float-time) 0.5)))  ; 500ms timeout
+       (condition-case nil
+           (progn
+             ;; 1x1 direct RGB query image; a=q means the terminal only
+             ;; answers and does not retain it.
+             (send-string-to-terminal
+              "\e_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\e\\\e[c")
+             (while (and (not done) (< (float-time) deadline))
+               (let ((ch (read-event nil nil 0.1)))
+                 (when (characterp ch)
+                   (setq response (concat response (string ch)))
+                   (when (string-match-p "\e_Gi=31;" response)
+                     (setq found t))
+                   ;; DA1 reply ESC [ ? ... c terminates the probe.
+                   (when (string-match-p "\e\\[\\?[0-9;]*c" response)
+                     (setq done t))))))
+         (error nil))
+       (kitty-gfx--log "kitty-query: %s raw=%S"
+                        (if found "supported" "unsupported") response)
+       (setq kitty-gfx--kitty-query-cache (if found 'supported 'unsupported))
+       found))))
+
 (defun kitty-gfx--kitty-detect ()
   "Return non-nil if the terminal supports Kitty graphics protocol.
 Reads env vars via `kitty-gfx--frame-getenv' so emacs --daemon
@@ -776,20 +819,40 @@ clients see the attached terminal's environment.
 
 Inside tmux `TERM_PROGRAM' is masked to \"tmux\", so we also accept
 terminal-specific env markers (e.g. `GHOSTTY_RESOURCES_DIR') as
-evidence that the outer terminal speaks the Kitty protocol."
+evidence that the outer terminal speaks the Kitty protocol.
+
+Over ssh none of those env markers survive -- ssh forwards only
+TERM -- so we also accept a Kitty-capable TERM (xterm-kitty,
+xterm-ghostty, wezterm), falling back to the frame's `tty-type'
+parameter for daemon clients, and as a last resort probe the
+terminal in-band via `kitty-gfx--query-kitty-support'.  The probe
+is skipped inside tmux, where the APC reply never reaches us."
   (let* ((frame (selected-frame))
          (kitty-pid (kitty-gfx--frame-getenv "KITTY_PID" frame))
          (term-prog (kitty-gfx--frame-getenv "TERM_PROGRAM" frame))
          (ghostty (or (kitty-gfx--frame-getenv "GHOSTTY_RESOURCES_DIR" frame)
                       (kitty-gfx--frame-getenv "GHOSTTY_BIN_DIR" frame)))
          (wezterm (kitty-gfx--frame-getenv "WEZTERM_EXECUTABLE" frame))
+         (frame-term (frame-parameter frame 'tty-type))
+         (env-term (kitty-gfx--frame-getenv "TERM" frame))
+         (term (cond ((and frame-term (not (equal frame-term "dumb"))) frame-term)
+                     ((and env-term (not (equal env-term "dumb"))) env-term)
+                     (t (or frame-term env-term))))
+         (in-tmux (kitty-gfx--frame-getenv "TMUX" frame))
          (supported (or kitty-pid
                         ghostty
                         wezterm
-                        (member term-prog '("kitty" "WezTerm" "ghostty")))))
-    (kitty-gfx--log "kitty-detect: %s (KITTY_PID=%s TERM_PROGRAM=%s GHOSTTY=%s WEZTERM=%s)"
+                        (member term-prog '("kitty" "WezTerm" "ghostty"))
+                        (and term
+                             (let ((case-fold-search t))
+                               (string-match-p "kitty\\|ghostty\\|wezterm" term)))
+                        (and (not in-tmux)
+                             (not (display-graphic-p frame))
+                             (kitty-gfx--query-kitty-support)))))
+    (kitty-gfx--log "kitty-detect: %s (KITTY_PID=%s TERM_PROGRAM=%s GHOSTTY=%s WEZTERM=%s TERM=%s TMUX=%s)"
                      supported kitty-pid term-prog
-                     (if ghostty "set" "no") (if wezterm "set" "no"))
+                     (if ghostty "set" "no") (if wezterm "set" "no")
+                     term (if in-tmux "yes" "no"))
     supported))
 
 (defun kitty-gfx--kitty-prepare (file image-id)
